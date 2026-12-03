@@ -1,0 +1,14 @@
+{
+  "cores": [
+    {"core":"right","length":1600,"ends":[{"id":"right.in","site":"bay","tail":2},{"id":"right.out","site":"east","tail":2}]},
+    {"core":"auxiliary","length":2400,"ends":[{"id":"aux.in","site":"west","tail":2},{"id":"aux.out","site":"east","tail":2}]},
+    {"core":"spare","length":1604,"ends":[{"id":"spare.in","site":"bay","tail":2},{"id":"spare.out","site":"east","tail":2}]},
+    {"core":"left","length":800,"ends":[{"id":"left.in","site":"west","tail":2},{"id":"left.out","site":"bay","tail":2}]}
+  ],
+  "joint":{"joint":"original","a":"left.out","b":"right.in"},
+  "paths":{"main":["left.in","right.out"],"aux":["aux.in","aux.out"],"alternate":["left.in","spare.out"]},
+  "trace":{"forward":{"id":"f1","distance":800,"loss":-90},"reverse":{"id":"r1","distance":1600,"loss":230}},
+  "transmit":-4000,
+  "terminal_loss":6,
+  "limits":[-4172,-4100]
+}
