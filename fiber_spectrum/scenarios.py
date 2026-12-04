@@ -64,7 +64,8 @@ class Scenario:
             values['previous'] = previous
         return self.act('trace.retest' if previous else 'trace.assess', expect=expect, **values)
 
-    def rules(self, path, *, version=None, conflict=False, low=False, middle=False, sharing=None):
+    def rules(self, path, *, version=None, conflict=False, low=False, middle=False, sharing=None,
+              allowed=None, exclusive=None):
         a,b = self.plant['paths'][path]
         limits = self.plant['limits'].copy() if path!='aux' else [-4200,-4000]
         if low:
@@ -74,14 +75,16 @@ class Scenario:
                         loss=self.plant['terminal_loss'],limits=limits)]
         if middle:
             devices.append(dict(port=f'{path}.mid', anchor='left.out', role='rx', order=0, limits=[-4190,-4120]))
-        ports = {d['port']:dict(allowed=list(range(16)),exclusive=[]) for d in devices}
+        ports = {d['port']:dict(allowed=list(allowed) if allowed else list(range(16)),exclusive=[]) for d in devices}
         if conflict:
             ports[f'{path}.rx']['exclusive'] = [[5,6]]
+        if exclusive:
+            ports[f'{path}.rx']['exclusive'] = exclusive
         paths = {path:devices}
         if sharing:
             shared_tx = f'{sharing}.tx'
             paths[sharing] = [dict(devices[0],port=shared_tx,anchor=self.plant['paths'][sharing][0]), devices[1]]
-            ports[shared_tx] = dict(allowed=list(range(16)),exclusive=[])
+            ports[shared_tx] = dict(allowed=list(allowed) if allowed else list(range(16)),exclusive=[])
         self.act('spectrum.publish', version=version or path, ports=ports, paths=paths)
 
     def plan(self, service, path, *, replan=False, slot=5, version=None, transmit_override=None, **extra):

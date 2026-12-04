@@ -14,6 +14,7 @@ TABLES = {
     'port_versions': ('start','start,port'), 'services': (None,'id'),
     'service_history': ('seq','seq,service'), 'plans': ('id','id'),
     'openings': ('start','id'), 'slots': ('start','opening,port'),
+    'moves': ('start','id'), 'move_slots': ('start','move,port'),
     'dependencies': ('opening','opening,kind,edge'), 'outages': ('start','start,service'),
 }
 JSON_COLUMNS = {'data','receipt','payload','decision','cause'}
@@ -111,9 +112,12 @@ def show(s, *, before=None, endpoint=None, revision=None, path=None, round_id=No
             if service is None and versions:
                 service = versions[0]['service']
             ids = {o['id'] for o in versions}
+            moves = [m for m in data['moves'] if m['opening'] in ids]
+            move_ids = {m['id'] for m in moves}
             return dict(services=[r for r in data['services'] if r['id']==service],
                         plans=[r for r in data['plans'] if r['service']==service], openings=versions,
                         slots=[r for r in data['slots'] if r['opening'] in ids],
+                        moves=moves, move_slots=[r for r in data['move_slots'] if r['move'] in move_ids],
                         outages=[r for r in data['outages'] if r['opening'] in ids],
                         events=[e for e in data['events'] if e['payload'].get('service')==service and service is not None])
         return data

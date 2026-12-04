@@ -60,7 +60,7 @@ def activation(s, seq, p, restore=False):
     requested_round = p.get('round')
     if requested_round is not None:
         name(requested_round)
-    test = s.one('SELECT * FROM rounds WHERE revision=? AND stop IS NULL AND start IS NOT NULL', revision)
+    test = current_test(s, revision)
     if test is None or (requested_round is not None and requested_round != test['id']):
         raise Reject('STALE_TEST' if requested_round is not None else 'NO_QUALIFIED_TEST', revision=revision,
                      evidence=[v for v in (requested_round, test['id'] if test else None) if v is not None])
@@ -97,6 +97,116 @@ def activation(s, seq, p, restore=False):
 def end_opening(s, seq, opening):
     s.run('UPDATE openings SET stop=? WHERE id=? AND stop IS NULL',seq,opening)
     s.run('UPDATE slots SET stop=? WHERE opening=? AND stop IS NULL',seq,opening)
+    for row in s.all('SELECT id FROM moves WHERE opening=? AND stop IS NULL', opening):
+        s.run('UPDATE moves SET stop=? WHERE id=?', seq, row['id'])
+        s.run('UPDATE move_slots SET stop=? WHERE move=? AND stop IS NULL', seq, row['id'])
+
+
+def current_test(s, revision):
+    return s.one('SELECT * FROM rounds WHERE revision=? AND stop IS NULL AND start IS NOT NULL', revision)
+
+
+def move(s, seq, p):
+    """Connect the replacement carrier on the target slot; the original opening keeps serving."""
+    key = name(p['service'])
+    service = s.require('SELECT * FROM services WHERE id=?', key, reason='UNKNOWN_SERVICE')
+    if service['state'] != 'lit':
+        raise Reject('SERVICE_STATE', state=service['state'])
+    opening = s.require('SELECT * FROM openings WHERE service=? AND stop IS NULL', key, reason='UNKNOWN_OPENING')
+    if 'opening' in p and integer(p['opening'], 1) != opening['id']:
+        raise Reject('STALE_OPENING', evidence=[opening['id']])
+    pending = s.one('SELECT id FROM moves WHERE service=? AND stop IS NULL', key)
+    if pending:
+        raise Reject('MOVE_PENDING', evidence=[pending['id']])
+    basis = json.loads(opening['data'])
+    requested = slots.slot(p['slot'])
+    if requested == basis['slot']:
+        raise Reject('SLOT_UNCHANGED', slot=requested)
+    path = basis['path']
+    row = topology.current(s, path)
+    revision = row['id']
+    snapshot = json.loads(row['data'])
+    if snapshot['status'] != 'effective':
+        raise Reject('PATH_DISCONNECTED', revision=revision, evidence=[opening['id']], path_status=snapshot)
+    if 'revision' in p and integer(p['revision'], 1) != revision:
+        raise Reject('STALE_REVISION', revision=revision, evidence=[opening['id']])
+    requested_round = p.get('round')
+    if requested_round is not None:
+        name(requested_round)
+    test = current_test(s, revision)
+    if test is None or (requested_round is not None and requested_round != test['id']):
+        raise Reject('STALE_TEST' if requested_round is not None else 'NO_QUALIFIED_TEST', revision=revision,
+                     evidence=[v for v in (requested_round, test['id'] if test else None) if v is not None])
+    version = basis['version']
+    configuration = json.loads(s.require('SELECT data FROM rule_versions WHERE id=?', version)['data'])
+    devices = slots.resolve_devices(snapshot, configuration['paths'][path])
+    try:
+        slots.check(s, version, configuration['ports'], devices, requested, p.get('port_slots'))
+    except Reject as exc:
+        exc.details.setdefault('revision', revision)
+        exc.details.setdefault('evidence', [test['id'], version])
+        raise
+    stages = power.calculate(snapshot, json.loads(test['data']), devices, basis['transmit'])
+    receivers = [item for item in stages if 'result' in item]
+    evidence = [opening['id'], test['id'], version]
+    if any(item['result'] != 'PASS' for item in receivers):
+        raise Reject('POWER_OUT_OF_RANGE', revision=revision, evidence=evidence, stages=stages, receivers=receivers)
+    data = dict(path=path, slot=requested, version=version, revision=revision, round=test['id'],
+                stages=stages, receivers=receivers, devices=devices, transmit=basis['transmit'])
+    s.run('INSERT INTO moves VALUES(?,?,?,?,?,?,NULL,?)', seq, key, opening['id'], requested, test['id'], seq, encode(data))
+    for device in devices:
+        s.run('INSERT INTO move_slots VALUES(?,?,?,?,NULL)', seq, device['port'], requested, seq)
+    return dict(data, reason='CONNECTED', revision=revision, evidence=evidence, move=seq, opening=opening['id'])
+
+
+def confirm(s, seq, p):
+    """Receiver-confirmed takeover: the connected slot replaces the original one in this submission."""
+    key = name(p['service'])
+    service = s.require('SELECT * FROM services WHERE id=?', key, reason='UNKNOWN_SERVICE')
+    if service['state'] != 'lit':
+        raise Reject('SERVICE_STATE', state=service['state'])
+    move_id = integer(p['move'], 1)
+    carrier = s.require('SELECT * FROM moves WHERE id=?', move_id, reason='UNKNOWN_MOVE')
+    if carrier['service'] != key:
+        raise Reject('MOVE_SERVICE_MISMATCH', move=move_id)
+    if carrier['stop'] is not None:
+        raise Reject('MOVE_ENDED', move=move_id)
+    opening = s.require('SELECT * FROM openings WHERE service=? AND stop IS NULL', key, reason='UNKNOWN_OPENING')
+    if integer(p['opening'], 1) != carrier['opening'] or opening['id'] != carrier['opening']:
+        raise Reject('STALE_OPENING', evidence=[carrier['opening']])
+    basis = json.loads(carrier['data'])
+    path = basis['path']
+    row = topology.current(s, path)
+    revision = row['id']
+    snapshot = json.loads(row['data'])
+    if snapshot['status'] != 'effective':
+        raise Reject('PATH_DISCONNECTED', revision=revision, evidence=[move_id], path_status=snapshot)
+    requested_round = name(p['round'])
+    test = current_test(s, revision)
+    if test is None or requested_round != test['id']:
+        raise Reject('STALE_TEST', revision=revision,
+                     evidence=[v for v in (requested_round, test['id'] if test else None) if v is not None])
+    version = basis['version']
+    configuration = json.loads(s.require('SELECT data FROM rule_versions WHERE id=?', version)['data'])
+    devices = slots.resolve_devices(snapshot, configuration['paths'][path])
+    stages = power.calculate(snapshot, json.loads(test['data']), devices, basis['transmit'])
+    receivers = [item for item in stages if 'result' in item]
+    evidence = [opening['id'], move_id, test['id'], version]
+    if any(item['result'] != 'PASS' for item in receivers):
+        raise Reject('POWER_OUT_OF_RANGE', revision=revision, evidence=evidence, stages=stages, receivers=receivers)
+    handover = dict(opening=opening['id'], move=move_id)
+    data = dict(path=path, slot=carrier['slot'], version=version, stages=stages, receivers=receivers,
+                devices=devices, transmit=basis['transmit'], handover=handover)
+    s.run('UPDATE openings SET stop=? WHERE id=?', seq, opening['id'])
+    s.run('UPDATE slots SET stop=? WHERE opening=? AND stop IS NULL', seq, opening['id'])
+    s.run('UPDATE moves SET stop=? WHERE id=?', seq, move_id)
+    s.run('UPDATE move_slots SET stop=? WHERE move=? AND stop IS NULL', seq, move_id)
+    s.run('INSERT INTO openings VALUES(?,?,?,?,?,?,NULL,?)', seq, key, revision, test['id'], opening['plan'], seq, encode(data))
+    for edge in snapshot['edges']:
+        s.run('INSERT INTO dependencies VALUES(?,?,?)', seq, edge['kind'], edge['id'])
+    for device in devices:
+        s.run('INSERT INTO slots VALUES(?,?,?,?,NULL)', seq, device['port'], carrier['slot'], seq)
+    return dict(data, reason='TOOK_OVER', revision=revision, evidence=evidence, opening=seq, move=move_id)
 
 
 def darken(s, seq, kind, edge, **details):
@@ -170,4 +280,5 @@ def audit(s, opening):
 
 
 HANDLERS = {'plan': plan, 'replan': lambda s,seq,p: plan(s,seq,p,True), 'open': activation,
-            'restore': lambda s,seq,p: activation(s,seq,p,True), 'close': close}
+            'restore': lambda s,seq,p: activation(s,seq,p,True), 'close': close,
+            'move': move, 'confirm': confirm}

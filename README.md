@@ -31,7 +31,7 @@ python3 -B -m fiber_spectrum demo --scenario last-port
 
 所有写入子命令使用 `--db PATH --input FILE`。文件内容是单个 JSON 对象。命令退出码 0 表示接收，2 表示输入或业务拒绝，3 表示 SQLite 存储异常。原始采集接收后回执为 `qualification: "unassessed"`。测试轮回执用 `qualified` 和 `eligible` 分别描述配对结果和当前开通资格。
 
-每个请求包含 `event_id` 和非负整数 `minute`。`join`、`cut`、`break`、`capture`、`open`、`restore` 还需要 `physical_key`。重传时复用原键和载荷，成功提交的原回执可按事件键或物理键查询。修正拒绝时提供新的键并用 `retry_of` 指向旧事件，沿用原业务或接续工单。带物理动作的业务拒绝也保留原业务结果。尚未提交的存储失败可以原键再试。
+每个请求包含 `event_id` 和非负整数 `minute`。`join`、`cut`、`break`、`capture`、`open`、`restore`、`move`、`confirm` 还需要 `physical_key`。重传时复用原键和载荷，成功提交的原回执可按事件键或物理键查询。修正拒绝时提供新的键并用 `retry_of` 指向旧事件，沿用原业务或接续工单。带物理动作的业务拒绝也保留原业务结果。尚未提交的存储失败可以原键再试。
 
 | 命令族 | 子命令及业务字段 |
 |---|---|
@@ -39,7 +39,7 @@ python3 -B -m fiber_spectrum demo --scenario last-port
 | `splice` | `path` 使用 `path`、`source`、`target`，三者标识命名实路及两端。`candidate` 使用 `candidate`、`source`、`target`、`edges`，候选边包含 `id`、`kind`（`core` 或 `joint`）、`a`、`b`、`length`。 |
 | `trace` | `capture` 使用 `capture`、`revision`、`direction`（`forward` 或 `reverse`）、`length`、`source`、`target`、`events`（每项含 `id`、`distance`、`loss`）及 `blind`（区间数组）。`assess` 使用 `round`、`revision`、`forward`、`reverse`。`retest` 追加 `previous`，可省略两个采集键以先暂停资格并登记补测请求。 |
 | `spectrum` | `publish` 使用 `version`、`ports`（以端口名为键，各含 `allowed`、`exclusive`）及 `paths`（以路径名为键，值为端口配置数组）。配置项含 `port`、`anchor`、`role`（`tx`、`rx` 或 `through`）、`order`；选填 `loss` 与 `anchor_kind`（`end` 或 `joint`）。`rx` 还需 `limits`。 |
-| `spectrum` | `plan` 和 `replan` 使用 `service`、`path`、`version`、`slot`、`transmit`，可附 `ports`、`revision`、`work`。`open` 与 `restore` 使用 `service`，可附 `plan`、`revision`、`round`、`slot`、`port_slots`。`close` 使用 `service`，在 `lit` 状态还需当前 `opening`。 |
+| `spectrum` | `plan` 和 `replan` 使用 `service`、`path`、`version`、`slot`、`transmit`，可附 `ports`、`revision`、`work`。`open` 与 `restore` 使用 `service`，可附 `plan`、`revision`、`round`、`slot`、`port_slots`。`close` 使用 `service`，在 `lit` 状态还需当前 `opening`。`move` 使用 `service`、`slot`，可附 `opening`、`revision`、`round`、`port_slots`，为在役业务接通原路目标槽的新载波并立即占槽。`confirm` 使用 `service`、`opening`、`move`、`round`，按当前签出轮复核全部收端后在同一笔提交中完成接管并释放原槽。 |
 
 例如，初始化后可将下列内容保存到 `$scratch/core.json`，用 `python3 -B -m fiber_spectrum splice core --db "$scratch/ledger.sqlite" --input "$scratch/core.json"` 登记一根芯。
 
@@ -48,6 +48,14 @@ python3 -B -m fiber_spectrum demo --scenario last-port
 ```
 
 `show` 支持 `--endpoint`、`--path`、`--revision`、`--round`、`--service`、`--work`、`--key`、`--opening`。`--opening` 可重算某次开通的实路、配对、收光和失光依赖，并查询该业务的当前路径与开通版本。`--before N` 查看提交序号 `N` 之前已可见的记录与状态，如 `show --db PATH --endpoint left.out --before 20`。
+
+## 在役换槽
+
+在役业务可经 `spectrum.move` 在原路接通目标槽的新载波：沿用原开通的通路、设备和发射设定，暂不支持改路。登记接通要求当前实路、当前签出轮、端口规则和全部收端功率都允许，原载波一并参加冲突判定。接通后目标槽立即计入占槽，普通开通和其他换槽都会看到，业务仍由原开通承载。
+
+收端经 `spectrum.confirm` 确认接管，须指明原开通、本次接通记录和现场确认所用的签出轮。该轮必须是当前有效签出轮，已封存的旧轮不能交接；确认按该轮损耗重新核定全部收端，通过后在同一笔提交中让新槽接管并释放原槽，交接本身不产生失光。已提交的接管回执重送返回原结果，已结束的接通记录不能再次用于交接。
+
+补测封存签出轮时，系统默认保留已接通的新载波及其占槽（另一种可行默认是补测开始时撤掉新载波、签出后重新接通，本实现不采用）。保留期间其他业务仍开不进目标槽，新签出后凭原接通记录收取新确认即可续办。开通失光或关闭时，其挂起的接通记录一并结束，两个槽的占用同时释放，实切只产生一次归于原在役开通的失光。
 
 ## 合成规则与单位
 

@@ -107,11 +107,14 @@ def check(s, version, rules, devices, requested, per_port):
         rule = rules[port]
         if requested not in rule['allowed']:
             raise Reject('SLOT_NOT_ALLOWED', port=port)
-        for occupied in s.all('SELECT * FROM slots WHERE port=? AND stop IS NULL ORDER BY slot', port):
+        for occupied in s.all('''SELECT slot, opening AS holder FROM slots WHERE port=? AND stop IS NULL
+                                 UNION ALL
+                                 SELECT slot, move FROM move_slots WHERE port=? AND stop IS NULL
+                                 ORDER BY slot''', port, port):
             other = occupied['slot']
             if other == requested or sorted((other,requested)) in rule['exclusive']:
                 raise Reject('SLOT_CONFLICT', port=port, occupied=other, requested=requested,
-                             evidence=[occupied['opening']])
+                             evidence=[occupied['holder']])
 
 
 HANDLERS = {'publish': publish}

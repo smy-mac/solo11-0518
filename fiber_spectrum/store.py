@@ -54,6 +54,15 @@ CREATE TABLE IF NOT EXISTS outages(service TEXT REFERENCES services, opening INT
     start INTEGER REFERENCES events, stop INTEGER REFERENCES events, cause TEXT, PRIMARY KEY(service,start));
 CREATE TABLE IF NOT EXISTS service_history(service TEXT REFERENCES services, seq INTEGER REFERENCES events,
     state TEXT, PRIMARY KEY(service,seq));
+CREATE TABLE IF NOT EXISTS moves(id INTEGER PRIMARY KEY REFERENCES events,
+    service TEXT REFERENCES services, opening INTEGER REFERENCES openings,
+    slot INTEGER CHECK(slot BETWEEN 0 AND 15), round TEXT REFERENCES rounds,
+    start INTEGER REFERENCES events, stop INTEGER REFERENCES events, data TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS one_move ON moves(service) WHERE stop IS NULL;
+CREATE TABLE IF NOT EXISTS move_slots(move INTEGER REFERENCES moves, port TEXT,
+    slot INTEGER CHECK(slot BETWEEN 0 AND 15),
+    start INTEGER REFERENCES events, stop INTEGER REFERENCES events, PRIMARY KEY(move,port));
+CREATE UNIQUE INDEX IF NOT EXISTS one_move_slot ON move_slots(port,slot) WHERE stop IS NULL;
 '''
 
 
@@ -110,7 +119,8 @@ def sequence(value):
 
 
 OBJECT_KEYS = ('service', 'round', 'capture', 'path', 'candidate', 'joint', 'core', 'work', 'version')
-PHYSICAL = {'splice.join', 'splice.cut', 'splice.break', 'trace.capture', 'spectrum.open', 'spectrum.restore'}
+PHYSICAL = {'splice.join', 'splice.cut', 'splice.break', 'trace.capture',
+            'spectrum.open', 'spectrum.restore', 'spectrum.move', 'spectrum.confirm'}
 
 
 class Store:
@@ -123,8 +133,8 @@ class Store:
                                       timeout=10, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA foreign_keys=ON')
-        if initialize or str(path) == ':memory:':
-            self.db.executescript('BEGIN IMMEDIATE;'+SCHEMA+'COMMIT;')
+        # The schema is additive (IF NOT EXISTS), so opening an older ledger migrates it in place.
+        self.db.executescript('BEGIN IMMEDIATE;'+SCHEMA+'COMMIT;')
 
     def __enter__(self):
         return self
