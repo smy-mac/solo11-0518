@@ -40,6 +40,7 @@ python3 -B -m fiber_spectrum demo --scenario last-port
 | `trace` | `capture` 使用 `capture`、`revision`、`direction`（`forward` 或 `reverse`）、`length`、`source`、`target`、`events`（每项含 `id`、`distance`、`loss`）及 `blind`（区间数组）。`assess` 使用 `round`、`revision`、`forward`、`reverse`。`retest` 追加 `previous`，可省略两个采集键以先暂停资格并登记补测请求。 |
 | `spectrum` | `publish` 使用 `version`、`ports`（以端口名为键，各含 `allowed`、`exclusive`）及 `paths`（以路径名为键，值为端口配置数组）。配置项含 `port`、`anchor`、`role`（`tx`、`rx` 或 `through`）、`order`；选填 `loss` 与 `anchor_kind`（`end` 或 `joint`）。`rx` 还需 `limits`。 |
 | `spectrum` | `plan` 和 `replan` 使用 `service`、`path`、`version`、`slot`、`transmit`，可附 `ports`、`revision`、`work`。`open` 与 `restore` 使用 `service`，可附 `plan`、`revision`、`round`、`slot`、`port_slots`。`close` 使用 `service`，在 `lit` 状态还需当前 `opening`。 |
+| `spectrum` | `open_group` 使用 `members`（至少两项），整组共用一个 `event_id` 与 `physical_key`，原子开通。每项含 `service`、当前签出 `round`、可选的 `plan` 与非空 `slots` 清单；计划槽必须在清单内，其余槽是本次明确授权的临场替代。替代只改变实际占用的槽，整条通路仍用同一槽，计划槽、实路、发射设定和验收依据照旧。 |
 
 例如，初始化后可将下列内容保存到 `$scratch/core.json`，用 `python3 -B -m fiber_spectrum splice core --db "$scratch/ledger.sqlite" --input "$scratch/core.json"` 登记一根芯。
 
@@ -56,3 +57,13 @@ python3 -B -m fiber_spectrum demo --scenario last-port
 - 原始损耗使用带符号整数 mdB。熔接合成损耗为两向平均值，线路传播损耗为每千米 40mdB。2400m 示例的熔接损耗是 70mdB，传播损耗是 96mdB。
 - 槽为 0 至 15 的整数。端口使用当前规则版的允许槽和互斥表，同槽恒互斥。收发功率单位为 mdBm。沿路逐段扣除 mdB 损耗，各接收端依据自己的闭区间核定。同里程先计熔接损耗，再按设备次序计入插损和接收读数。示例发端 −4000mdBm，终端设备插损 6mdB，终端收光 −4172mdBm。
 - 派生损耗和功率以约分后的 `numerator`、`denominator` 保存并输出。输入禁用浮点数。已生效的变更按 `(minute, seq)` 排列。拓扑、合格测试和占槽采用半开有效区间，同分钟先切后测读取切后状态。迟到输入保留拒绝回执及原始分钟。
+
+## 整组开通
+
+`open_group` 把同一交付窗的多条波分通路当作一笔业务，要么整组同时点亮，要么整组拒绝：
+
+- 每个成员先逐条通过与单路 `open` 完全相同的门槛——当前实路、签出轮未被正常补测封存、按当前实路核定全部收端功率、按设备实际落到的物理端口查当前规则版与占用。任一成员的签出轮已封存，整组都不能亮。
+- 槽位核定在实际落账时进行，并把同组其他成员即将占用的槽算进冲突。同槽恒互斥，明列的相邻互斥对也按物理端口判定。即使每条单查都能开，只要找不到让全组同时成立的分配，回执即拒绝（`GROUP_SLOT_CONFLICT`），所有成员仍是待开通，端口上没有这笔新增占用。
+- 值班台默认规则在等价分配间保持稳定：成员按申请顺序处理，每个成员取其 `slots` 清单中仍能让后续成员全部落位的最靠前候选，即尽量少动现场预设。回执的 `assignment` 列出每个业务的计划槽与最终实际槽，`members` 给出各自独立的开通实绩编号（`opening`）。
+- 成组只约束开通这一刻。成功后每条业务由自己的开通实绩承载，可照常逐条 `close` 停用，或经熔接点实切、断纤进入逐路失光（`dark`）。整组事件只有一个提交序号，`show --before` 看不到只点亮其中一条的中间状态。
+- 重开账簿后用原键和原载荷重送，取回原回执；已结束的占用不会因此重新出现。单路开通编号在既有账簿中仍可查、仍可用于原有操作；开通编号改由独立的 `opening_seq` 计数器发放，旧编号保持不变。

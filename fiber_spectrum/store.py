@@ -40,7 +40,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_port_version ON port_versions(port) WHERE 
 CREATE TABLE IF NOT EXISTS services(id TEXT PRIMARY KEY, state TEXT);
 CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY REFERENCES events, service TEXT REFERENCES services,
     revision INTEGER REFERENCES revisions, version TEXT REFERENCES rule_versions, data TEXT);
-CREATE TABLE IF NOT EXISTS openings(id INTEGER PRIMARY KEY REFERENCES events, service TEXT REFERENCES services,
+CREATE TABLE IF NOT EXISTS openings(id INTEGER PRIMARY KEY, service TEXT REFERENCES services,
     revision INTEGER REFERENCES revisions, round TEXT REFERENCES rounds, plan INTEGER REFERENCES plans,
     start INTEGER REFERENCES events, stop INTEGER REFERENCES events, data TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS one_opening ON openings(service) WHERE stop IS NULL;
@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS outages(service TEXT REFERENCES services, opening INT
     start INTEGER REFERENCES events, stop INTEGER REFERENCES events, cause TEXT, PRIMARY KEY(service,start));
 CREATE TABLE IF NOT EXISTS service_history(service TEXT REFERENCES services, seq INTEGER REFERENCES events,
     state TEXT, PRIMARY KEY(service,seq));
+CREATE TABLE IF NOT EXISTS opening_seq(value INTEGER NOT NULL);
 '''
 
 
@@ -110,7 +111,8 @@ def sequence(value):
 
 
 OBJECT_KEYS = ('service', 'round', 'capture', 'path', 'candidate', 'joint', 'core', 'work', 'version')
-PHYSICAL = {'splice.join', 'splice.cut', 'splice.break', 'trace.capture', 'spectrum.open', 'spectrum.restore'}
+PHYSICAL = {'splice.join', 'splice.cut', 'splice.break', 'trace.capture',
+            'spectrum.open', 'spectrum.restore', 'spectrum.open_group'}
 
 
 class Store:
@@ -125,6 +127,33 @@ class Store:
         self.db.execute('PRAGMA foreign_keys=ON')
         if initialize or str(path) == ':memory:':
             self.db.executescript('BEGIN IMMEDIATE;'+SCHEMA+'COMMIT;')
+        self._migrate_openings()
+
+    def _migrate_openings(self):
+        """Group activations share one event seq across several openings, so opening ids
+        are no longer event foreign keys. Rebuild legacy ledgers in place, then seed the
+        dedicated opening-id counter from whatever ids already exist."""
+        ddl = self.db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='openings'").fetchone()
+        if ddl is not None and 'PRIMARY KEY REFERENCES events' in ddl[0]:
+            self.db.execute('PRAGMA foreign_keys=OFF')
+            self.db.execute('BEGIN IMMEDIATE')
+            for statement in (
+                "CREATE TABLE openings_new(id INTEGER PRIMARY KEY, service TEXT REFERENCES services,"
+                " revision INTEGER REFERENCES revisions, round TEXT REFERENCES rounds, plan INTEGER REFERENCES plans,"
+                " start INTEGER REFERENCES events, stop INTEGER REFERENCES events, data TEXT)",
+                'INSERT INTO openings_new SELECT id,service,revision,round,plan,start,stop,data FROM openings',
+                'DROP TABLE openings',
+                'ALTER TABLE openings_new RENAME TO openings',
+                'CREATE UNIQUE INDEX one_opening ON openings(service) WHERE stop IS NULL',
+            ):
+                self.db.execute(statement)
+            self.db.execute('COMMIT')
+            self.db.execute('PRAGMA foreign_keys=ON')
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='opening_seq'").fetchone() is None:
+            self.db.execute('CREATE TABLE opening_seq(value INTEGER NOT NULL)')
+        if self.db.execute('SELECT 1 FROM opening_seq LIMIT 1').fetchone() is None:
+            highest = self.db.execute('SELECT COALESCE(MAX(id),0) AS m FROM openings').fetchone()['m']
+            self.db.execute('INSERT INTO opening_seq VALUES(?)', (int(highest),))
 
     def __enter__(self):
         return self

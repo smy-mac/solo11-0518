@@ -94,6 +94,20 @@ def resolve_devices(snapshot, devices):
     return resolved
 
 
+def live_slots(s, port):
+    """Slots currently held on one physical port by committed, still-open activations."""
+    return [row['slot'] for row in
+            s.all('SELECT slot FROM slots WHERE port=? AND stop IS NULL ORDER BY slot', port)]
+
+
+def port_conflict(rule, occupied, requested):
+    """Same-slot clashes and listed adjacent exclusivity are judged per physical port."""
+    for other in occupied:
+        if other == requested or sorted((other, requested)) in rule['exclusive']:
+            return other
+    return None
+
+
 def check(s, version, rules, devices, requested, per_port):
     ports = {d['port'] for d in devices}
     if per_port is not None:
@@ -107,11 +121,12 @@ def check(s, version, rules, devices, requested, per_port):
         rule = rules[port]
         if requested not in rule['allowed']:
             raise Reject('SLOT_NOT_ALLOWED', port=port)
-        for occupied in s.all('SELECT * FROM slots WHERE port=? AND stop IS NULL ORDER BY slot', port):
-            other = occupied['slot']
-            if other == requested or sorted((other,requested)) in rule['exclusive']:
-                raise Reject('SLOT_CONFLICT', port=port, occupied=other, requested=requested,
-                             evidence=[occupied['opening']])
+        occupied = s.all('SELECT * FROM slots WHERE port=? AND stop IS NULL ORDER BY slot', port)
+        clash = port_conflict(rule, [row['slot'] for row in occupied], requested)
+        if clash is not None:
+            row = next(row for row in occupied if row['slot'] == clash)
+            raise Reject('SLOT_CONFLICT', port=port, occupied=clash, requested=requested,
+                         evidence=[row['opening']])
 
 
 HANDLERS = {'publish': publish}

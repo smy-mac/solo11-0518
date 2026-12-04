@@ -41,7 +41,21 @@ def plan(s, seq, p, replan=False):
     return dict(revision=revision['id'], evidence=[seq,version], plan=seq, **data)
 
 
-def activation(s, seq, p, restore=False):
+def next_opening_id(s, seq):
+    """Opening ids come from a ledger-wide monotonic counter so one group event can own
+    several openings. The counter never falls behind the current event seq, so a single
+    activation keeps id == seq exactly as before; only a group (which needs several ids
+    for one seq) pushes it ahead. It is seeded above every existing id, so legacy opening
+    numbers in an existing ledger never change."""
+    s.run('UPDATE opening_seq SET value=MAX(value+1, ?)', seq)
+    return s.one('SELECT value FROM opening_seq')['value']
+
+
+def _prepare_activation(s, p, restore=False):
+    """Run every gate an activation must pass, without writing anything. The group path
+    reuses this preparation, so group members face the identical checks as single opens.
+    Slot gates are applied by the caller, then _power keeps the same check ordering the
+    single activation always had: rule/slot gates before the power waterfall."""
     key = name(p['service'])
     service = s.require('SELECT * FROM services WHERE id=?', key, reason='UNKNOWN_SERVICE')
     if service['state'] != ('dark' if restore else 'draft'):
@@ -66,32 +80,172 @@ def activation(s, seq, p, restore=False):
                      evidence=[v for v in (requested_round, test['id'] if test else None) if v is not None])
     version = plan_row['version']
     configuration = json.loads(s.require('SELECT data FROM rule_versions WHERE id=?', version)['data'])
-    requested = intent['slot']
-    if 'slot' in p and slots.slot(p['slot']) != requested:
+    if 'slot' in p and slots.slot(p['slot']) != intent['slot']:
         raise Reject('SLOT_PLAN_MISMATCH', revision=revision)
     try:
         devices = slots.resolve_devices(snapshot, configuration['paths'][intent['path']])
-        slots.check(s, version, configuration['ports'], devices, requested, p.get('port_slots'))
     except Reject as exc:
         exc.details.setdefault('revision', revision)
         exc.details.setdefault('evidence', [test['id'],version])
         raise
-    stages = power.calculate(snapshot, json.loads(test['data']), devices, intent['transmit'])
+    return dict(key=key, service=service, plan_row=plan_row, intent=intent, revision=revision,
+                snapshot=snapshot, test=test, version=version, configuration=configuration,
+                devices=devices)
+
+
+def _power(prepared):
+    stages = power.calculate(prepared['snapshot'], json.loads(prepared['test']['data']),
+                             prepared['devices'], prepared['intent']['transmit'])
     receivers = [item for item in stages if 'result' in item]
-    evidence = [plan_row['id'],test['id'],version]
+    evidence = [prepared['plan_row']['id'], prepared['test']['id'], prepared['version']]
     if any(item['result'] != 'PASS' for item in receivers):
-        raise Reject('POWER_OUT_OF_RANGE', revision=revision, evidence=evidence, stages=stages, receivers=receivers)
-    data = dict(path=intent['path'], slot=requested, version=version, stages=stages, receivers=receivers,
-                devices=devices, transmit=intent['transmit'])
-    s.run('INSERT INTO openings VALUES(?,?,?,?,?,?,NULL,?)', seq,key,revision,test['id'],plan_row['id'],seq,encode(data))
-    for edge in snapshot['edges']:
-        s.run('INSERT INTO dependencies VALUES(?,?,?)', seq,edge['kind'],edge['id'])
-    for device in devices:
-        s.run('INSERT INTO slots VALUES(?,?,?,?,NULL)',seq,device['port'],requested,seq)
+        raise Reject('POWER_OUT_OF_RANGE', revision=prepared['revision'], evidence=evidence,
+                     stages=stages, receivers=receivers)
+    prepared.update(stages=stages, receivers=receivers, evidence=evidence)
+    return prepared
+
+
+def _commit_activation(s, seq, prepared, actual_slot, restore=False):
+    """Persist one opening at actual_slot. Substitution only changes the occupied slot;
+    the whole route still uses that one slot, while the planned slot, route, transmit
+    setting and acceptance evidence remain as planned."""
+    opening_id = next_opening_id(s, seq)
+    key = prepared['key']
+    data = dict(path=prepared['intent']['path'], slot=actual_slot, version=prepared['version'],
+                stages=prepared['stages'], receivers=prepared['receivers'],
+                devices=prepared['devices'], transmit=prepared['intent']['transmit'])
+    s.run('INSERT INTO openings VALUES(?,?,?,?,?,?,NULL,?)', opening_id,key,prepared['revision'],
+          prepared['test']['id'],prepared['plan_row']['id'],seq,encode(data))
+    for edge in prepared['snapshot']['edges']:
+        s.run('INSERT INTO dependencies VALUES(?,?,?)', opening_id,edge['kind'],edge['id'])
+    for device in prepared['devices']:
+        s.run('INSERT INTO slots VALUES(?,?,?,?,NULL)',opening_id,device['port'],actual_slot,seq)
     if restore:
         s.run('UPDATE outages SET stop=? WHERE service=? AND stop IS NULL',seq,key)
     state(s, seq, key, 'lit')
-    return dict(revision=revision, evidence=evidence, opening=seq, **data)
+    return dict(service=key, revision=prepared['revision'], evidence=prepared['evidence'],
+                opening=opening_id, **data)
+
+
+def activation(s, seq, p, restore=False):
+    prepared = _prepare_activation(s, p, restore)
+    try:
+        slots.check(s, prepared['version'], prepared['configuration']['ports'],
+                    prepared['devices'], prepared['intent']['slot'], p.get('port_slots'))
+    except Reject as exc:
+        exc.details.setdefault('revision', prepared['revision'])
+        exc.details.setdefault('evidence', [prepared['test']['id'], prepared['version']])
+        raise
+    _power(prepared)
+    return _commit_activation(s, seq, prepared, prepared['intent']['slot'], restore)
+
+
+def _group_choices(member, prepared):
+    values = sequence(member.get('slots'))
+    if not values:
+        raise Reject('EMPTY_SLOT_CHOICE', service=prepared['key'])
+    choices = []
+    for value in values:
+        candidate = slots.slot(value)
+        if candidate not in choices:
+            choices.append(candidate)
+    if prepared['intent']['slot'] not in choices:
+        raise Reject('SLOT_PLAN_MISMATCH', service=prepared['key'], revision=prepared['revision'])
+    return choices
+
+
+def _live_feasibility(s, prepared, candidate):
+    """The exact slot gates slots.check applies at ledger time: current rule version,
+    allowed slot, same-slot and listed adjacent exclusivity, per physical port."""
+    rules = prepared['configuration']['ports']
+    version = prepared['version']
+    for device in prepared['devices']:
+        port = device['port']
+        current = s.one('SELECT version FROM port_versions WHERE port=? AND stop IS NULL', port)
+        if not current or current['version'] != version:
+            return 'STALE_RULE_VERSION', dict(port=port, evidence=[version])
+        rule = rules[port]
+        if candidate not in rule['allowed']:
+            return 'SLOT_NOT_ALLOWED', dict(port=port)
+        clash = slots.port_conflict(rule, slots.live_slots(s, port), candidate)
+        if clash is not None:
+            return 'SLOT_CONFLICT', dict(port=port, occupied=clash, requested=candidate)
+    return None
+
+
+def _assign_group(s, prepared):
+    """Find one slot per member that holds for the whole group simultaneously.
+
+    Desk default rule, stable across equivalent assignments: members are taken in request
+    order and each keeps the earliest choice in its listed fallback order that still lets
+    every later member land — the least movement away from the planned preset. Slots the
+    other members are about to occupy count as conflicts on each physical port."""
+    feasible = []
+    for item in prepared:
+        verdicts = [(candidate, _live_feasibility(s, item, candidate)) for candidate in item['choices']]
+        good = [candidate for candidate, verdict in verdicts if verdict is None]
+        if not good:
+            reason, details = next(verdict for _, verdict in verdicts if verdict is not None)
+            raise Reject(reason, service=item['key'], **details)
+        feasible.append(good)
+    held = {}
+
+    def backtrack(index):
+        if index == len(feasible):
+            return []
+        item = prepared[index]
+        ports = [d['port'] for d in item['devices']]
+        rules = item['configuration']['ports']
+        for candidate in feasible[index]:
+            blocked_port = next((port for port in ports
+                                 if slots.port_conflict(rules[port], held.get(port, ()), candidate) is not None),
+                                None)
+            if blocked_port is not None:
+                continue
+            for port in ports:
+                held.setdefault(port, set()).add(candidate)
+            rest = backtrack(index + 1)
+            if rest is not None:
+                return [candidate] + rest
+            for port in ports:
+                held[port].discard(candidate)
+                if not held[port]:
+                    del held[port]
+        return None
+
+    assignment = backtrack(0)
+    if assignment is None:
+        raise Reject('GROUP_SLOT_CONFLICT', members=[item['key'] for item in prepared],
+                     choices={item['key']: item['choices'] for item in prepared})
+    return assignment
+
+
+def open_group(s, seq, p):
+    """Activate a whole delivery group atomically. Either every member lights under one
+    joint assignment, or the request is rejected and no member occupies anything new."""
+    members = sequence(p.get('members'))
+    if len(members) < 2:
+        raise Reject('GROUP_REQUIRES_TWO')
+    if any(not isinstance(member, dict) for member in members):
+        raise Reject('INVALID_LIST')
+    prepared = []
+    seen = set()
+    for member in members:
+        item = _prepare_activation(s, member)
+        if item['key'] in seen:
+            raise Reject('DUPLICATE_GROUP_MEMBER', service=item['key'])
+        seen.add(item['key'])
+        item['choices'] = _group_choices(member, item)
+        prepared.append(item)
+    assignment = _assign_group(s, prepared)
+    receipts = []
+    for item, actual_slot in zip(prepared, assignment):
+        _power(item)
+        receipts.append(_commit_activation(s, seq, item, actual_slot))
+    return dict(reason='GROUP_OPENED',
+                assignment=[dict(service=item['key'], plan_slot=item['intent']['slot'], slot=actual_slot)
+                            for item, actual_slot in zip(prepared, assignment)],
+                members=receipts)
 
 
 def end_opening(s, seq, opening):
@@ -170,4 +324,4 @@ def audit(s, opening):
 
 
 HANDLERS = {'plan': plan, 'replan': lambda s,seq,p: plan(s,seq,p,True), 'open': activation,
-            'restore': lambda s,seq,p: activation(s,seq,p,True), 'close': close}
+            'restore': lambda s,seq,p: activation(s,seq,p,True), 'close': close, 'open_group': open_group}
