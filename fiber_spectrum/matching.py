@@ -4,6 +4,7 @@ from fractions import Fraction
 import itertools
 import json
 
+from . import gates
 from .store import Reject, encode, integer, name, rational, sequence
 
 TOLERANCE = 8
@@ -103,7 +104,14 @@ def suspend(s, seq, revision):
     s.run('UPDATE rounds SET stop=? WHERE revision=? AND start IS NOT NULL AND stop IS NULL', seq, revision)
 
 
-def assess(s, seq, p, retest=False):
+def _load_assess(s, p, retest=False):
+    """Read-only validation and evidence loading (no lock required).
+
+    Runs entirely in autocommit read mode so a retest pairing never blocks
+    other submissions.  The authoritative commit phase re-runs this against
+    the latest committed state, so a revision archived while a pairing is in
+    flight cannot produce a round signed against a stale revision.
+    """
     key, revision = name(p['round']), integer(p['revision'], 1)
     if s.one('SELECT 1 FROM rounds WHERE id=?', key):
         raise Reject('ROUND_EXISTS')
@@ -120,12 +128,9 @@ def assess(s, seq, p, retest=False):
         raise Reject('USE_RETEST')
     f = p.get('forward')
     r = p.get('reverse')
-    start = None
-    if retest and f is None and r is None:
-        suspend(s, seq, revision)
-        data = dict(qualified=False, issues=[dict(code='RETEST_PENDING')])
-    else:
-        captures = []
+    pending = retest and f is None and r is None
+    captures = []
+    if not pending:
         for direction, ident in [('forward', f), ('reverse', r)]:
             cap = s.require('SELECT * FROM captures WHERE id=?', name(ident), reason='UNKNOWN_CAPTURE')
             data = json.loads(cap['data'])
@@ -135,14 +140,49 @@ def assess(s, seq, p, retest=False):
             if retest and (ident in (prior['forward'], prior['reverse']) or cap['seq'] <= prior['seq']):
                 raise Reject('NEW_CAPTURES_REQUIRED', capture=ident)
             captures.append(data)
-        data = assess_evidence(json.loads(row['data']), *captures)
-        if row['stop'] is None and (retest or data['qualified']):
-            suspend(s, seq, revision)
-        if row['stop'] is None and data['qualified']:
-            start = seq
-    s.run('INSERT INTO rounds VALUES(?,?,?,?,?,?,?,?,NULL)', key, seq, revision, f, r, previous, encode(data), start)
-    return dict(reason='SIGNED' if data['qualified'] else 'RETEST_REQUIRED', revision=revision,
-                eligible=start is not None, evidence=[v for v in (key,f,r,previous) if v is not None], **data)
+    return dict(key=key, revision=revision, row=row, previous=previous, prior=(prior if retest else None),
+                forward=f, reverse=r, pending=pending, captures=captures)
 
 
-HANDLERS = {'capture': capture, 'assess': assess, 'retest': lambda s, seq, p: assess(s, seq, p, True)}
+def _evaluate_assess(loaded):
+    """Pure bidirectional pairing; never touches the database."""
+    if loaded['pending']:
+        return dict(qualified=False, issues=[dict(code='RETEST_PENDING')])
+    return assess_evidence(json.loads(loaded['row']['data']), *loaded['captures'])
+
+
+def prepare_assess(s, p, retest=False):
+    """Lock-free phase: validate inputs and complete the bidirectional math."""
+    loaded = _load_assess(s, p, retest)
+    if not loaded['pending']:
+        # Controllable pause inside pairing, before any write lock is taken.
+        gates.checkpoint('pairing', loaded['key'])
+    data = _evaluate_assess(loaded)
+    return dict(loaded=loaded, data=data, retest=retest)
+
+
+def apply_assess(s, seq, p, retest=False):
+    """Authoritative phase inside the write transaction; re-reads every fact."""
+    loaded = _load_assess(s, p, retest)
+    data = _evaluate_assess(loaded)
+    key, f, r, previous = loaded['key'], loaded['forward'], loaded['reverse'], loaded['previous']
+    start_seq = None
+    if loaded['pending']:
+        suspend(s, seq, loaded['revision'])
+    else:
+        if row_is_open(loaded['row']) and (retest or data['qualified']):
+            suspend(s, seq, loaded['revision'])
+        if row_is_open(loaded['row']) and data['qualified']:
+            start_seq = seq
+    s.run('INSERT INTO rounds VALUES(?,?,?,?,?,?,?,?,NULL)', key, seq, loaded['revision'], f, r, previous,
+          encode(data), start_seq)
+    return dict(reason='SIGNED' if data['qualified'] else 'RETEST_REQUIRED', revision=loaded['revision'],
+                eligible=start_seq is not None, evidence=[v for v in (key, f, r, previous) if v is not None], **data)
+
+
+def row_is_open(row):
+    return row['stop'] is None
+
+
+HANDLERS = {'capture': capture, 'assess': lambda s, seq, p: apply_assess(s, seq, p, False),
+            'retest': lambda s, seq, p: apply_assess(s, seq, p, True)}

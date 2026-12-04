@@ -64,11 +64,13 @@ class Scenario:
             values['previous'] = previous
         return self.act('trace.retest' if previous else 'trace.assess', expect=expect, **values)
 
-    def rules(self, path, *, version=None, conflict=False, low=False, middle=False, sharing=None):
+    def rules(self, path, *, version=None, conflict=False, low=False, middle=False, sharing=None, low_limit=None):
         a,b = self.plant['paths'][path]
         limits = self.plant['limits'].copy() if path!='aux' else [-4200,-4000]
         if low:
             limits[0] = -4171
+        if low_limit is not None:
+            limits[0] = low_limit
         devices = [dict(port=f'{path}.tx', anchor=a, role='tx', order=0),
                    dict(port=f'{path}.rx', anchor=b, role='rx', order=0,
                         loss=self.plant['terminal_loss'],limits=limits)]

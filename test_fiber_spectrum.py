@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import sqlite3
@@ -8,7 +9,7 @@ from tempfile import TemporaryDirectory
 from threading import Barrier
 import unittest
 
-from fiber_spectrum import lifecycle, matching, power, query, slots, store, topology
+from fiber_spectrum import gates, lifecycle, matching, power, query, slots, store, topology
 from fiber_spectrum.scenarios import Scenario
 
 ROOT = Path(__file__).resolve().parent
@@ -325,6 +326,313 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(result.returncode,2)
         self.assertEqual(json.loads(result.stdout)['reason'],'FLOAT_INPUT')
         self.assertEqual(cli('show','--db',self.path.with_name('absent')).returncode,3)
+
+
+class ParallelLedgerTest(unittest.TestCase):
+    """Interleavings driven by controllable prepare-phase pause points.
+
+    Bidirectional pairing and along-route power accounting finish before the
+    SQLite write lock is taken.  Every assertion below therefore hinges on the
+    order of commits and queries on a real on-disk ledger, never on the
+    order in which calculations happened.
+    """
+
+    def setUp(self):
+        tmp = TemporaryDirectory(prefix='fiber-parallel-')
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(gates.clear)
+        self.path = Path(tmp.name)/'ledger.sqlite'
+        self.s = store.Store(self.path, initialize=True)
+        self.addCleanup(self.s.db.close)
+        self.sc = Scenario(self.s)
+        self.pool = ThreadPoolExecutor(max_workers=2)
+        self.addCleanup(self.pool.shutdown)
+
+    def client(self):
+        # The connection is created and closed inside the calling thread: SQLite
+        # connections are thread-affine and must not be shared across threads.
+        db = store.Store(self.path)
+        self.addCleanup(db.db.close)
+        return db
+
+    def start_submit(self, action, payload):
+        def call():
+            db = store.Store(self.path)
+            try:
+                return db.submit(action, payload)
+            finally:
+                db.db.close()
+        return self.pool.submit(call)
+
+    @staticmethod
+    def wait_arrived(pause):
+        if not pause.arrived.wait(timeout=5):
+            raise AssertionError('worker never reached the pause point')
+
+    @contextmanager
+    def paused(self, kind, key):
+        # Guarantees the parked worker is released even if an assertion fails
+        # mid-interleaving, so test cleanup never blocks on a stuck gate.
+        pause = gates.install(kind, key)
+        try:
+            yield pause
+        finally:
+            gates.release(kind, key)
+
+    def physical(self, action, key, minute, **data):
+        return dict(event_id=key, minute=minute, physical_key=key, **data)
+
+    def capture_pair(self, prefix, revision, minute, *, forward_loss, reverse_loss,
+                     source='left.in', target='right.out', length=2400, joint_distance=800):
+        fw = self.physical('trace.capture', f'{prefix}.forward', minute, capture=f'{prefix}.forward',
+                           revision=revision, source=source, target=target, length=length,
+                           direction='forward', events=[dict(id=f'{prefix}.f', distance=joint_distance,
+                                                              loss=forward_loss)], blind=[])
+        rv = self.physical('trace.capture', f'{prefix}.reverse', minute, capture=f'{prefix}.reverse',
+                           revision=revision, source=target, target=source, length=length,
+                           direction='reverse', events=[dict(id=f'{prefix}.r', distance=length-joint_distance,
+                                                              loss=reverse_loss)], blind=[])
+        self.s.submit('trace.capture', fw)
+        self.s.submit('trace.capture', rv)
+
+    def active_rounds(self, revision):
+        return self.s.all('SELECT id FROM rounds WHERE revision=? AND start IS NOT NULL AND stop IS NULL', revision)
+
+    def test_pairing_paused_lets_independent_open_commit_and_survive(self):
+        self.sc.seed()
+        rev = self.sc.measure('main', 'main')['revision']
+        self.sc.measure('aux', 'aux')
+        self.sc.rules('main')
+        self.sc.rules('aux')
+        self.sc.plan('main-svc', 'main')
+        self.sc.plan('aux-svc', 'aux')
+        # Two fresh captures for a complete retest that would sign out on its own.
+        self.capture_pair('again', rev, 90, forward_loss=-90, reverse_loss=230)
+        with self.paused('pairing', 'retest-round') as pause:
+            worker = self.start_submit('trace.retest', dict(event_id='retest', minute=90, round='retest-round',
+                                                            revision=rev, previous='main',
+                                                            forward='again.forward', reverse='again.reverse'))
+            self.wait_arrived(pause)
+            # Same ledger, separate connection, disjoint cores and ports, qualified round.
+            other = self.client()
+            opened = other.submit('spectrum.open', self.physical('spectrum.open', 'aux-open', 90, service='aux-svc'))
+            self.assertEqual(opened['result'], 'accepted', opened)
+            view = query.show(other, service='aux-svc')
+            self.assertEqual(view['services'][0]['state'], 'lit')
+            self.assertTrue(view['openings'] and view['slots'])
+        retest = worker.result(timeout=5)
+        self.assertEqual(retest['result'], 'accepted')
+        self.assertTrue(retest['eligible'])
+        # The independent opening and its slots remain, and the retest signed out.
+        self.assertEqual(query.show(self.s, service='aux-svc')['services'][0]['state'], 'lit')
+        self.assertTrue(self.s.all('SELECT 1 FROM slots WHERE stop IS NULL'))
+        self.assertEqual([r['id'] for r in self.active_rounds(rev)], ['retest-round'])
+        self.assertEqual(self.s.one('SELECT stop FROM rounds WHERE id=?', 'main')['stop'], retest['seq'])
+
+    def test_power_paused_slot_conflict_rejects_without_any_port_occupation(self):
+        self.sc.seed()
+        self.sc.plant['paths']['local'] = ['right.in', 'right.out']
+        self.sc.path('local')
+        self.sc.measure('main', 'main')
+        self.sc.measure('local', 'local')
+        self.sc.rules('main', sharing='local')
+        self.sc.plan('first', 'main')
+        self.sc.plan('second', 'local', version='main', transmit_override=-4100)
+        with self.paused('power', 'first') as pause:
+            first = self.start_submit('spectrum.open', self.physical('spectrum.open', 'first-open', 90, service='first'))
+            self.wait_arrived(pause)
+            # The named local route opens first and captures the shared receiver slot.
+            other = self.client()
+            winner = other.submit('spectrum.open', self.physical('spectrum.open', 'second-open', 90, service='second'))
+            self.assertEqual(winner['result'], 'accepted', winner)
+        refusal = first.result(timeout=5)
+        self.assertEqual(refusal['reason'], 'SLOT_CONFLICT')
+        self.assertEqual(refusal['port'], 'main.rx')
+        self.assertEqual(self.states_of(other), dict(first='draft', second='lit'))
+        # The loser leaves no opening, no slots and no dependencies behind.
+        self.assertEqual(self.s.all('SELECT * FROM openings WHERE service=?', 'first'), [])
+        self.assertEqual(self.s.all('SELECT * FROM slots s JOIN openings o ON o.id=s.opening WHERE o.service=?',
+                                    'first'), [])
+        self.assertEqual(self.s.all('SELECT * FROM dependencies d JOIN openings o ON o.id=d.opening WHERE o.service=?',
+                                    'first'), [])
+        self.assertEqual([r['port'] for r in query.show(self.s, service='second')['slots']],
+                         ['local.tx', 'main.rx'])
+
+    def test_cut_during_paused_pairing_archives_revision_and_retest_goes_stale(self):
+        self.sc.seed()
+        rev = self.sc.measure('main', 'r0')['revision']
+        self.sc.rules('main')
+        self.sc.plan('incumbent', 'main')
+        self.sc.open('incumbent')
+        self.capture_pair('redo', rev, 90, forward_loss=-90, reverse_loss=230)
+        with self.paused('pairing', 'redo-round') as pause:
+            worker = self.start_submit('trace.retest', dict(event_id='redo', minute=90, round='redo-round',
+                                                            revision=rev, previous='r0',
+                                                            forward='redo.forward', reverse='redo.reverse'))
+            self.wait_arrived(pause)
+            other = self.client()
+            cut = other.submit('splice.cut', self.physical('splice.cut', 'cut-90', 90, joint='original'))
+            self.assertEqual(cut['result'], 'accepted', cut)
+            # Before the pairing resumes the outage, released slots and sealed R0 are visible.
+            self.assertEqual(query.show(other, service='incumbent')['services'][0]['state'], 'dark')
+            self.assertEqual(other.all('SELECT * FROM slots WHERE stop IS NULL'), [])
+            self.assertIsNotNone(other.one('SELECT stop FROM revisions WHERE id=?', rev)['stop'])
+            self.assertIsNotNone(other.one('SELECT stop FROM rounds WHERE id=?', 'r0')['stop'])
+        retest = worker.result(timeout=5)
+        self.assertEqual(retest['reason'], 'STALE_REVISION')
+        # No round is signed out against the old revision; the cut's effects stay intact.
+        self.assertEqual(self.active_rounds(rev), [])
+        self.assertEqual(query.show(self.s, service='incumbent')['services'][0]['state'], 'dark')
+        outage = query.show(self.s, service='incumbent')['outages'][0]
+        self.assertIsNone(outage['stop'])
+        self.assertEqual(self.s.one('SELECT stop FROM joints WHERE id=?', 'original')['stop'], cut['seq'])
+        # Ordinary historical assessment of archived revision R0 still works via the same entry.
+        historical = self.s.submit('trace.assess', dict(event_id='history', minute=91, round='archive-r0',
+                                                        revision=rev, forward='r0.forward', reverse='r0.reverse'))
+        self.assertEqual(historical['reason'], 'SIGNED')
+        self.assertTrue(historical['qualified'])
+        self.assertFalse(historical['eligible'])
+
+    def test_default_ordering_open_ready_first_is_decided_by_commit_not_calculation(self):
+        # Default policy: submissions decide openings in commit order.  A ready
+        # opening that commits while a retest is still pairing is carried by the
+        # then-effective R0; the later R1 sign-out cannot change that basis.
+        self.sc.seed()
+        rev = self.sc.measure('main', 'r0')['revision']
+        self.sc.rules('main', low_limit=-4173)
+        self.sc.plan('served', 'main')
+        self.capture_pair('r1', rev, 90, forward_loss=-92, reverse_loss=240)
+        with self.paused('pairing', 'r1-round') as pause:
+            retest_job = self.start_submit('trace.retest', dict(event_id='r1-event', minute=90, round='r1-round',
+                                                                revision=rev, previous='r0',
+                                                                forward='r1.forward', reverse='r1.reverse'))
+            self.wait_arrived(pause)
+            other = self.client()
+            opened = other.submit('spectrum.open', self.physical('spectrum.open', 'open-r0', 90, service='served'))
+            self.assertEqual(opened['result'], 'accepted', opened)
+            self.assertEqual(opened['revision'], rev)
+        retest = retest_job.result(timeout=5)
+        self.assertTrue(retest['eligible'])
+        view = query.show(other, service='served')
+        opening_id = view['openings'][0]['id']
+        self.assertEqual(view['openings'][0]['round'], 'r0')
+        audit = query.show(other, opening=opening_id)
+        joint_stage = next(stage for stage in audit['stages'] if stage['kind'] == 'joint')
+        self.assertEqual(store.fraction(joint_stage['loss']), 70)
+        receiver = audit['stages'][-1]
+        self.assertEqual(store.fraction(receiver['outgoing']), -4172)
+        self.assertEqual(receiver['result'], 'PASS')
+
+    def test_round_signed_before_opening_commits_redecides_power_on_new_round(self):
+        # Same interleaving the other way: when R1 is already booked before the
+        # opening commits, the R0-based waterfall computed during preparation is
+        # discarded and the receipt is decided by R1.
+        self.sc.seed()
+        rev = self.sc.measure('main', 'r0')['revision']
+        self.sc.rules('main', low_limit=-4173)
+        self.sc.plan('served', 'main')
+        self.capture_pair('r1', rev, 90, forward_loss=-92, reverse_loss=240)
+        with self.paused('power', 'served') as pause:
+            open_job = self.start_submit('spectrum.open', self.physical('spectrum.open', 'open-late', 90,
+                                                                        service='served'))
+            self.wait_arrived(pause)
+            other = self.client()
+            r1 = other.submit('trace.retest', dict(event_id='r1-event', minute=90, round='r1-round', revision=rev,
+                                                   previous='r0', forward='r1.forward', reverse='r1.reverse'))
+            self.assertTrue(r1['eligible'])
+        refusal = open_job.result(timeout=5)
+        self.assertEqual(refusal['reason'], 'POWER_OUT_OF_RANGE')
+        self.assertEqual(store.fraction(refusal['receivers'][0]['outgoing']), -4176)
+        self.assertEqual(query.show(other, service='served')['services'][0]['state'], 'draft')
+        self.assertFalse(self.s.all('SELECT 1 FROM slots WHERE stop IS NULL'))
+        # Explicitly asking for the archived R0 keeps the old-round rule.
+        explicit = self.s.submit('spectrum.open', self.physical('spectrum.open', 'open-r0-explicit', 91,
+                                                                service='served', round='r0'))
+        self.assertEqual(explicit['reason'], 'STALE_TEST')
+
+    def test_legacy_ledger_reopens_and_retransmission_keeps_original_receipt(self):
+        self.sc.seed()
+        self.sc.measure('main', 'main')
+        self.sc.rules('main')
+        self.sc.plan('user', 'main')
+        payload = self.physical('spectrum.open', 'legacy-open', 50, service='user')
+        first = self.s.submit('spectrum.open', payload)
+        self.assertEqual(first['result'], 'accepted')
+        # An existing on-disk ledger is reopened through a brand new connection.
+        with store.Store(self.path) as reopened:
+            duplicate = reopened.submit('spectrum.open', dict(payload))
+            self.assertEqual(duplicate, first)
+            self.assertEqual(duplicate['opening'], first['opening'])
+            view = query.show(reopened, service='user')
+            self.assertEqual(view['services'][0]['state'], 'lit')
+            self.assertEqual(len(view['slots']), 2)
+        # Basis, slots and receipt are one atomic fact: no partial opening exists.
+        self.assertEqual(len(self.s.all('SELECT * FROM openings WHERE stop IS NULL')), 1)
+        self.assertEqual(len(self.s.all('SELECT * FROM slots WHERE stop IS NULL')), 2)
+
+    def test_held_signout_order_waits_but_cut_and_independent_path_still_commit(self):
+        # Explicit waiting policy: hold this path's sign-out order by parking the
+        # opening's preparation before it takes the lock, then drive R1 to book
+        # first.  The wait may only delay this path's new opening -- a cut and an
+        # independent path keep committing -- and when the opening finally runs
+        # it is decided by R1, never by the R0 waterfall computed earlier.
+        self.sc.seed()
+        rev = self.sc.measure('main', 'r0')['revision']
+        self.sc.measure('aux', 'aux')
+        self.sc.rules('main', low_limit=-4173)
+        self.sc.rules('aux')
+        self.sc.plan('served', 'main')
+        self.sc.plan('aux-svc', 'aux')
+        self.capture_pair('r1', rev, 90, forward_loss=-92, reverse_loss=240)
+        with self.paused('power', 'served') as pause:
+            open_job = self.start_submit('spectrum.open', self.physical('spectrum.open', 'open-wait', 90,
+                                                                        service='served'))
+            self.wait_arrived(pause)
+            other = self.client()
+            # An independent path with disjoint cores and ports opens straight away.
+            independent = other.submit('spectrum.open', self.physical('spectrum.open', 'aux-open', 90,
+                                                                      service='aux-svc'))
+            self.assertEqual(independent['result'], 'accepted', independent)
+            # A real cut on a disjoint joint still commits while the opening waits.
+            self.s.submit('splice.join', self.physical('splice.join', 'extra-join', 90,
+                                                       joint='side', a='aux.out', b='spare.out'))
+            joined = other.submit('splice.cut', self.physical('splice.cut', 'side-cut', 90, joint='side'))
+            self.assertEqual(joined['result'], 'accepted', joined)
+            # R1 signs out while the main-path opening is still holding its order.
+            r1 = other.submit('trace.retest', dict(event_id='r1-event', minute=90, round='r1-round', revision=rev,
+                                                   previous='r0', forward='r1.forward', reverse='r1.reverse'))
+            self.assertTrue(r1['eligible'])
+        refusal = open_job.result(timeout=5)
+        self.assertEqual(refusal['reason'], 'POWER_OUT_OF_RANGE')
+        self.assertEqual(store.fraction(refusal['receivers'][0]['outgoing']), -4176)
+        self.assertEqual(query.show(other, service='served')['services'][0]['state'], 'draft')
+        # The independent opening survived; the main service holds no slots.
+        self.assertEqual(query.show(other, service='aux-svc')['services'][0]['state'], 'lit')
+        self.assertEqual({r['service'] for r in other.all(
+            'SELECT o.service FROM slots s JOIN openings o ON o.id=s.opening WHERE s.stop IS NULL')}, {'aux-svc'})
+        # Once the blocker clears the service stays draft; an explicit R0 request keeps the old-round rule.
+        explicit = self.s.submit('spectrum.open', self.physical('spectrum.open', 'r0-only', 91,
+                                                                service='served', round='r0'))
+        self.assertEqual(explicit['reason'], 'STALE_TEST')
+
+    def test_without_pauses_heavy_work_commits_through_the_normal_entry(self):
+        # With no pause installed the checkpoint is a no-op and both heavy
+        # actions behave exactly as the direct handlers, via Store.submit.
+        self.sc.seed()
+        rev = self.sc.measure('main', 'plain')['revision']
+        self.sc.rules('main')
+        self.sc.plan('user', 'main')
+        opened = self.s.submit('spectrum.open', self.physical('spectrum.open', 'plain-open', 60, service='user'))
+        self.assertEqual(opened['result'], 'accepted')
+        self.assertEqual(store.fraction(opened['receivers'][0]['outgoing']), -4172)
+        self.capture_pair('again', rev, 61, forward_loss=-90, reverse_loss=230)
+        retest = self.s.submit('trace.retest', dict(event_id='plain-retest', minute=61, round='plain-r1',
+                                                    revision=rev, previous='plain',
+                                                    forward='again.forward', reverse='again.reverse'))
+        self.assertTrue(retest['eligible'])
+
+    def states_of(self, connection):
+        return {r['id']: r['state'] for r in connection.all('SELECT * FROM services')}
 
 
 if __name__ == '__main__':

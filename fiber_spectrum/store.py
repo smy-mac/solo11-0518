@@ -147,6 +147,24 @@ class Store:
             raise Reject(reason, reference=list(args))
         return row
 
+    # Heavy handlers whose calculations must not hold the SQLite write lock.
+    # The prepare call performs only read-only work (pairing math or the
+    # along-route power waterfall plus slot checks); the apply call re-reads
+    # every fact authoritatively inside the write transaction, so a result
+    # computed before another submission committed can never decide the
+    # receipt.  All other handlers stay fully transactional as before.
+    def _preparers(self, group, verb):
+        from . import lifecycle, matching
+        if group == 'trace' and verb in ('assess', 'retest'):
+            retest = verb == 'retest'
+            return (lambda s, p: matching.prepare_assess(s, p, retest),
+                    lambda s, seq, p: matching.apply_assess(s, seq, p, retest))
+        if group == 'spectrum' and verb in ('open', 'restore'):
+            restore = verb == 'restore'
+            return (lambda s, p: lifecycle.prepare_activation(s, p, restore),
+                    lambda s, seq, p: lifecycle.apply_activation(s, seq, p, restore))
+        return None
+
     def submit(self, action, payload):
         from . import lifecycle, matching, slots, topology
         key = payload.get('event_id') if isinstance(payload, dict) else None
@@ -164,6 +182,31 @@ class Store:
             minute = integer(payload['minute'], 0, 2**63 - 1)
             raw = encode({k: v for k, v in payload.items() if k != 'event_id'})
             physical = name(payload['physical_key']) if action in PHYSICAL else None
+            group, verb = action.split('.')
+            preparer = self._preparers(group, verb)
+
+            # Lock-free idempotency read: a finished retransmission is answered
+            # immediately without blocking or repeating any calculation.
+            existing = self.one('SELECT * FROM events WHERE key=? UNION ALL SELECT e.* FROM aliases a JOIN events e ON e.seq=a.seq WHERE a.key=?', key, key)
+            if existing:
+                if existing['action'] != action or existing['payload'] != raw:
+                    return response('rejected', 'EVENT_KEY_CONFLICT')
+                return json.loads(existing['receipt'])
+
+            # Lock-free preparation.  Business rejects computed here are still
+            # journaled in the write transaction below, so their receipts remain
+            # idempotent and queryable exactly like every other rejection.  A
+            # prepared success is deliberately not reused: the apply phase re-reads
+            # every fact and re-decides, so its result cannot go stale.
+            prepare_error = None
+            if preparer is not None:
+                try:
+                    preparer[0](self, payload)
+                except Reject as exc:
+                    prepare_error = exc
+                except (KeyError, TypeError, ValueError, OverflowError, AttributeError, IndexError) as exc:
+                    prepare_error = Reject('INVALID_INPUT', detail=str(exc))
+
             self.run('BEGIN IMMEDIATE')
             try:
                 old = self.one('SELECT * FROM events WHERE key=? UNION ALL SELECT e.* FROM aliases a JOIN events e ON e.seq=a.seq WHERE a.key=?', key, key)
@@ -199,10 +242,17 @@ class Store:
                         if (not prior or json.loads(prior['receipt'])['result'] != 'rejected'
                                 or prior['action'].split('.')[0] != action.split('.')[0] or identity != original_identity):
                             raise Reject('INVALID_RETRY')
-                    group, verb = action.split('.')
-                    handlers = {'splice': topology.HANDLERS, 'trace': matching.HANDLERS,
-                                'spectrum': {**slots.HANDLERS, **lifecycle.HANDLERS}}
-                    result = handlers[group][verb](self, seq, payload)
+                    if preparer is not None:
+                        # Reject the prepared outcome first so it stays the answer
+                        # when no intervening commit could have changed it; a state
+                        # change means the authoritative apply re-decides below.
+                        if prepare_error is not None:
+                            raise prepare_error
+                        result = preparer[1](self, seq, payload)
+                    else:
+                        handlers = {'splice': topology.HANDLERS, 'trace': matching.HANDLERS,
+                                    'spectrum': {**slots.HANDLERS, **lifecycle.HANDLERS}}
+                        result = handlers[group][verb](self, seq, payload)
                     receipt = response(result.pop('result', 'accepted'), result.pop('reason', 'OK'), **result)
                 except (Reject, KeyError, TypeError, ValueError, OverflowError, AttributeError, IndexError) as exc:
                     self.run('ROLLBACK TO business')

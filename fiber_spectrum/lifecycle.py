@@ -1,7 +1,7 @@
 """Service intents, atomic activations and dependency-driven outages."""
 import json
 
-from . import power, slots, topology
+from . import gates, power, slots, topology
 from .store import Reject, encode, integer, name, sequence
 
 
@@ -41,7 +41,15 @@ def plan(s, seq, p, replan=False):
     return dict(revision=revision['id'], evidence=[seq,version], plan=seq, **data)
 
 
-def activation(s, seq, p, restore=False):
+def _load_activation(s, p, restore=False):
+    """Read-only validation for an opening (no lock required).
+
+    Resolves the service, plan, current revision, qualified round and the
+    slot/rule tables without writing.  The commit phase re-runs this against
+    the latest committed state, so a round signed out (or a slot captured by
+    another service) while the power waterfall is in flight cannot be hidden
+    from the receipt.
+    """
     key = name(p['service'])
     service = s.require('SELECT * FROM services WHERE id=?', key, reason='UNKNOWN_SERVICE')
     if service['state'] != ('dark' if restore else 'draft'):
@@ -55,7 +63,7 @@ def activation(s, seq, p, restore=False):
     snapshot = json.loads(row['data'])
     if snapshot['status'] != 'effective':
         raise Reject('PATH_DISCONNECTED', revision=revision, evidence=[plan_row['id']], path_status=snapshot)
-    if plan_row['revision'] != revision or ('revision' in p and integer(p['revision'],1) != revision):
+    if plan_row['revision'] != revision or ('revision' in p and integer(p['revision'], 1) != revision):
         raise Reject('STALE_REVISION', revision=revision, evidence=[plan_row['id']])
     requested_round = p.get('round')
     if requested_round is not None:
@@ -74,24 +82,54 @@ def activation(s, seq, p, restore=False):
         slots.check(s, version, configuration['ports'], devices, requested, p.get('port_slots'))
     except Reject as exc:
         exc.details.setdefault('revision', revision)
-        exc.details.setdefault('evidence', [test['id'],version])
+        exc.details.setdefault('evidence', [test['id'], version])
         raise
-    stages = power.calculate(snapshot, json.loads(test['data']), devices, intent['transmit'])
+    return dict(key=key, plan_row=plan_row, intent=intent, row=row, revision=revision, snapshot=snapshot,
+                test=test, version=version, configuration=configuration, requested=requested,
+                devices=devices, restore=restore)
+
+
+def _power(loaded):
+    """Pure along-route power waterfall; never touches the database."""
+    stages = power.calculate(loaded['snapshot'], json.loads(loaded['test']['data']),
+                             loaded['devices'], loaded['intent']['transmit'])
     receivers = [item for item in stages if 'result' in item]
-    evidence = [plan_row['id'],test['id'],version]
+    evidence = [loaded['plan_row']['id'], loaded['test']['id'], loaded['version']]
     if any(item['result'] != 'PASS' for item in receivers):
-        raise Reject('POWER_OUT_OF_RANGE', revision=revision, evidence=evidence, stages=stages, receivers=receivers)
+        raise Reject('POWER_OUT_OF_RANGE', revision=loaded['revision'], evidence=evidence,
+                     stages=stages, receivers=receivers)
+    return stages, receivers, evidence
+
+
+def prepare_activation(s, p, restore=False):
+    """Lock-free phase: resolve every fact, check slots, run power accounting."""
+    loaded = _load_activation(s, p, restore)
+    # Controllable pause after the slot check and before/within the power
+    # waterfall, while this connection holds no SQLite write lock.
+    gates.checkpoint('power', loaded['key'])
+    stages, receivers, evidence = _power(loaded)
+    return dict(loaded=loaded, stages=stages, receivers=receivers, evidence=evidence)
+
+
+def apply_activation(s, seq, p, restore=False):
+    """Authoritative phase inside the write transaction; re-reads every fact."""
+    loaded = _load_activation(s, p, restore)
+    stages, receivers, evidence = _power(loaded)
+    intent, snapshot, test, version, requested, devices = (
+        loaded['intent'], loaded['snapshot'], loaded['test'], loaded['version'],
+        loaded['requested'], loaded['devices'])
     data = dict(path=intent['path'], slot=requested, version=version, stages=stages, receivers=receivers,
                 devices=devices, transmit=intent['transmit'])
-    s.run('INSERT INTO openings VALUES(?,?,?,?,?,?,NULL,?)', seq,key,revision,test['id'],plan_row['id'],seq,encode(data))
+    s.run('INSERT INTO openings VALUES(?,?,?,?,?,?,NULL,?)', seq, loaded['key'], loaded['revision'],
+          test['id'], loaded['plan_row']['id'], seq, encode(data))
     for edge in snapshot['edges']:
-        s.run('INSERT INTO dependencies VALUES(?,?,?)', seq,edge['kind'],edge['id'])
+        s.run('INSERT INTO dependencies VALUES(?,?,?)', seq, edge['kind'], edge['id'])
     for device in devices:
-        s.run('INSERT INTO slots VALUES(?,?,?,?,NULL)',seq,device['port'],requested,seq)
+        s.run('INSERT INTO slots VALUES(?,?,?,?,NULL)', seq, device['port'], requested, seq)
     if restore:
-        s.run('UPDATE outages SET stop=? WHERE service=? AND stop IS NULL',seq,key)
-    state(s, seq, key, 'lit')
-    return dict(revision=revision, evidence=evidence, opening=seq, **data)
+        s.run('UPDATE outages SET stop=? WHERE service=? AND stop IS NULL', seq, loaded['key'])
+    state(s, seq, loaded['key'], 'lit')
+    return dict(revision=loaded['revision'], evidence=evidence, opening=seq, **data)
 
 
 def end_opening(s, seq, opening):
@@ -169,5 +207,6 @@ def audit(s, opening):
                           and recomputed==json.loads(test['data'])), outages=outages)
 
 
-HANDLERS = {'plan': plan, 'replan': lambda s,seq,p: plan(s,seq,p,True), 'open': activation,
-            'restore': lambda s,seq,p: activation(s,seq,p,True), 'close': close}
+HANDLERS = {'plan': plan, 'replan': lambda s,seq,p: plan(s,seq,p,True),
+            'open': lambda s, seq, p: apply_activation(s, seq, p, False),
+            'restore': lambda s, seq, p: apply_activation(s, seq, p, True), 'close': close}
