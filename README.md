@@ -36,6 +36,7 @@ python3 -B -m fiber_spectrum demo --scenario last-port
 | 命令族 | 子命令及业务字段 |
 |---|---|
 | `splice` | `core` 用 `core`、`length` 与两项 `ends`（`id`、`site`、`tail`）登记缆芯。`plan` 保存 `work`、`a`、`b` 和可选的 `expected_joint`。`join` 使用 `joint`、`a`、`b`。`cut` 使用 `joint`。`break` 使用 `core` 和从该芯登记的第一端起算的 `distance`。实作可附 `work`。 |
+| `splice` | `claim` 用 `order` 与 `core` 领取停光作业单；`release` 用 `order` 按原单编号交回。 |
 | `splice` | `path` 使用 `path`、`source`、`target`，三者标识命名实路及两端。`candidate` 使用 `candidate`、`source`、`target`、`edges`，候选边包含 `id`、`kind`（`core` 或 `joint`）、`a`、`b`、`length`。 |
 | `trace` | `capture` 使用 `capture`、`revision`、`direction`（`forward` 或 `reverse`）、`length`、`source`、`target`、`events`（每项含 `id`、`distance`、`loss`）及 `blind`（区间数组）。`assess` 使用 `round`、`revision`、`forward`、`reverse`。`retest` 追加 `previous`，可省略两个采集键以先暂停资格并登记补测请求。 |
 | `spectrum` | `publish` 使用 `version`、`ports`（以端口名为键，各含 `allowed`、`exclusive`）及 `paths`（以路径名为键，值为端口配置数组）。配置项含 `port`、`anchor`、`role`（`tx`、`rx` 或 `through`）、`order`；选填 `loss` 与 `anchor_kind`（`end` 或 `joint`）。`rx` 还需 `limits`。 |
@@ -47,7 +48,16 @@ python3 -B -m fiber_spectrum demo --scenario last-port
 {"event_id":"stock-01","minute":0,"core":"demo-core","length":800,"ends":[{"id":"demo.west","site":"west","tail":2},{"id":"demo.bay","site":"bay","tail":2}]}
 ```
 
-`show` 支持 `--endpoint`、`--path`、`--revision`、`--round`、`--service`、`--work`、`--key`、`--opening`。`--opening` 可重算某次开通的实路、配对、收光和失光依赖，并查询该业务的当前路径与开通版本。`--before N` 查看提交序号 `N` 之前已可见的记录与状态，如 `show --db PATH --endpoint left.out --before 20`。
+`show` 支持 `--endpoint`、`--path`、`--revision`、`--round`、`--service`、`--work`、`--key`、`--opening`、`--order`。`--opening` 可重算某次开通的实路、配对、收光和失光依赖，并查询该业务的当前路径与开通版本。`--before N` 查看提交序号 `N` 之前已可见的记录与状态，如 `show --db PATH --endpoint left.out --before 20`。
+
+## 停光作业单
+
+接续班施工前用 `splice claim` 领单，完工后按原单编号 `splice release` 交回。作业单覆盖指定缆芯的两端：即使芯已实断，两端所连的半芯也分别保护。判断只看实际端点、有效边和芯内实断，不按站点名；收端设在接续盒前面也不构成隔离。活动发端取自开通实绩保存的设备，其光沿完整缆芯和有效熔接边越出命名通路传播，只有芯内实断能挡住它。领单、实接、开通（含失光续办恢复）都在各自落账时核对这两份账，不用查看页面的结果代替：
+
+- 领单时任何活动发端能到达作业芯任一端，拒绝并指出挡住领单的开通编号，不留下有效作业单。
+- 实接事务内核对新增连通部分与当前开通：接通后仍有活动发端能到达被覆盖端点的，整笔实接拒绝，余长、芯长、熔接边与修订均不变。无光实接允许落账，作业单立即覆盖新增的送光通道（默认做法；领单时固定隔离端点、范围外实接一律等交单的另一种做法未实现）。
+- 开通或恢复的发端能到达被覆盖端点的，拒绝并返回作业单编号，业务保持待开且不新增占槽。与作业范围无关的实接和送光照常办理。
+- 交回只结束原单编号的单；重报旧单的交回不能结束后来领到的单。交回后，此前仅因停光作业被挡住的开通在其余条件仍满足时可正常成立。
 
 ## 合成规则与单位
 

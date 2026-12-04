@@ -15,6 +15,7 @@ TABLES = {
     'service_history': ('seq','seq,service'), 'plans': ('id','id'),
     'openings': ('start','id'), 'slots': ('start','opening,port'),
     'dependencies': ('opening','opening,kind,edge'), 'outages': ('start','start,service'),
+    'work_orders': ('start','id'),
 }
 JSON_COLUMNS = {'data','receipt','payload','decision','cause'}
 
@@ -75,7 +76,7 @@ def snapshot(s, before):
 
 
 def show(s, *, before=None, endpoint=None, revision=None, path=None, round_id=None,
-         service=None, key=None, work=None, opening=None):
+         service=None, key=None, work=None, opening=None, order=None):
     if before is not None:
         integer(before,1,2**63-1)
     s.run('BEGIN')
@@ -105,6 +106,9 @@ def show(s, *, before=None, endpoint=None, revision=None, path=None, round_id=No
         if work is not None:
             return dict(plans=[p for p in data['splice_plans'] if p['id']==work],
                         events=[e for e in data['events'] if e['payload'].get('work')==work])
+        if order is not None:
+            return dict(orders=[o for o in data['work_orders'] if o['id']==order],
+                        events=[e for e in data['events'] if e['payload'].get('order')==order])
         if service is not None or opening is not None:
             versions = [o for o in data['openings'] if (service is None or o['service']==service)
                         and (opening is None or o['id']==opening)]

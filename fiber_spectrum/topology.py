@@ -92,6 +92,54 @@ def current(s, path):
     return s.require('SELECT * FROM revisions WHERE path=? AND stop IS NULL', path, reason='UNKNOWN_PATH')
 
 
+def light_conflicts(s, *, ends=None, source=None):
+    """Transmitters that can reach ends covered by active stop-light orders.
+
+    Light saved with an opening travels along intact cores and effective joints,
+    beyond the named path, and is stopped only by an actual core break. The
+    transmitters come from the provisioning record (lifecycle), the edges and
+    breaks from the physical ledger (topology); both are read at commit time.
+    With ``source`` the check is for a hypothetical transmitter at that end
+    (an opening being written), otherwise for every currently lit opening.
+    With ``ends`` the covered set is those ends (an order being claimed),
+    otherwise the ends covered by every currently active order.
+    """
+    parent = {row['id']: row['id'] for row in s.all('SELECT id FROM ends')}
+
+    def find(endpoint):
+        while parent[endpoint] != endpoint:
+            parent[endpoint] = parent[parent[endpoint]]
+            endpoint = parent[endpoint]
+        return endpoint
+
+    for row in s.all('''SELECT a.id AS a, b.id AS b FROM cores c
+                        JOIN ends a ON a.core=c.id JOIN ends b ON b.core=c.id AND a.rowid<b.rowid
+                        WHERE c.broken IS NULL
+                        UNION ALL SELECT a,b FROM joints WHERE stop IS NULL'''):
+        parent[find(row['a'])] = find(row['b'])
+    if source is not None:
+        sources = [dict(opening=None, service=None, source=source)]
+    else:
+        sources = []
+        for row in s.all('SELECT id, service, data FROM openings WHERE stop IS NULL'):
+            for device in json.loads(row['data'])['devices']:
+                if device['role'] == 'tx' and device['anchor_kind'] == 'end':
+                    sources.append(dict(opening=row['id'], service=row['service'], source=device['anchor']))
+    if ends is not None:
+        covered = {endpoint: [None] for endpoint in ends}
+    else:
+        covered = defaultdict(list)
+        for row in s.all('''SELECT w.id AS ident, e.id AS endpoint FROM work_orders w
+                            JOIN ends e ON e.core=w.core WHERE w.stop IS NULL'''):
+            covered[row['endpoint']].append(row['ident'])
+    conflicts = []
+    for hit in sources:
+        for endpoint, orders in covered.items():
+            if find(hit['source']) == find(endpoint):
+                conflicts.extend(dict(hit, order=order, endpoint=endpoint) for order in orders)
+    return conflicts
+
+
 def refresh(s, seq, path, graph):
     old = s.one('SELECT * FROM revisions WHERE path=? AND stop IS NULL', path['id'])
     try:
@@ -176,7 +224,12 @@ def join(s, seq, p, initial=False):
     s.run('INSERT INTO joints(id,a,b,start) VALUES(?,?,?,?)', key, a['id'], b['id'], seq)
     for end in (a, b):
         s.run('INSERT INTO joined_ends VALUES(?,?)', end['id'], key)
-    return dict(evidence=[key, a['id'], b['id']], trims=trim, revisions=topology_change(s, seq, key, 'join'))
+    revisions = topology_change(s, seq, key, 'join')
+    conflicts = light_conflicts(s)
+    if conflicts:
+        raise Reject('LIGHT_REACHES_WORK', orders=sorted({c['order'] for c in conflicts}),
+                     openings=sorted({c['opening'] for c in conflicts}))
+    return dict(evidence=[key, a['id'], b['id']], trims=trim, revisions=revisions)
 
 
 def cut(s, seq, p):
@@ -197,6 +250,31 @@ def break_core(s, seq, p):
     s.run('UPDATE cores SET point=?,broken=? WHERE id=?', point, seq, key)
     revisions = topology_change(s, seq, key, 'break')
     return dict(evidence=[key], revisions=revisions, dark=darken(s, seq, 'core', key, point=point))
+
+
+def claim(s, seq, p):
+    order, core_id = name(p['order']), name(p['core'])
+    s.require('SELECT id FROM cores WHERE id=?', core_id, reason='UNKNOWN_CORE')
+    if s.one('SELECT 1 FROM work_orders WHERE id=?', order):
+        raise Reject('ORDER_EXISTS')
+    # The order covers both ends of the core; a broken core keeps its two halves protected separately.
+    ends = [row['id'] for row in s.all('SELECT id FROM ends WHERE core=? ORDER BY rowid', core_id)]
+    conflicts = light_conflicts(s, ends=set(ends))
+    if conflicts:
+        raise Reject('LIGHT_REACHES_WORK', endpoints=sorted({c['endpoint'] for c in conflicts}),
+                     openings=sorted({c['opening'] for c in conflicts}),
+                     services=sorted({c['service'] for c in conflicts}))
+    s.run('INSERT INTO work_orders(id,core,start) VALUES(?,?,?)', order, core_id, seq)
+    return dict(evidence=[order, core_id, *ends], order=order, core=core_id, ends=ends)
+
+
+def release(s, seq, p):
+    order = name(p['order'])
+    row = s.require('SELECT * FROM work_orders WHERE id=?', order, reason='UNKNOWN_ORDER')
+    if row['stop'] is not None:
+        raise Reject('ORDER_NOT_ACTIVE', core=row['core'])
+    s.run('UPDATE work_orders SET stop=? WHERE id=?', seq, order)
+    return dict(evidence=[order, row['core']], order=order, core=row['core'])
 
 
 def path(s, seq, p):
@@ -245,4 +323,5 @@ def candidate(s, seq, p):
 
 
 HANDLERS = {'core': core, 'plan': plan, 'join': join, 'cut': cut, 'break': break_core,
-            'path': path, 'candidate': candidate, '_initial_joint': lambda s, seq, p: join(s, seq, p, True)}
+            'path': path, 'candidate': candidate, 'claim': claim, 'release': release,
+            '_initial_joint': lambda s, seq, p: join(s, seq, p, True)}

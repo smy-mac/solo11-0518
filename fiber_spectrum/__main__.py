@@ -22,7 +22,7 @@ def parser():
         p.add_argument('--db',required=True)
         if command=='show':
             selection = p.add_mutually_exclusive_group()
-            for key in ('endpoint','revision','path','round','service','key','work','opening'):
+            for key in ('endpoint','revision','path','round','service','key','work','opening','order'):
                 selection.add_argument('--'+key, type=int if key in ('revision','opening') else str,
                                        dest='round_id' if key=='round' else key)
             p.add_argument('--before',type=int)

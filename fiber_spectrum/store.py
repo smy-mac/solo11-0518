@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS outages(service TEXT REFERENCES services, opening INT
     start INTEGER REFERENCES events, stop INTEGER REFERENCES events, cause TEXT, PRIMARY KEY(service,start));
 CREATE TABLE IF NOT EXISTS service_history(service TEXT REFERENCES services, seq INTEGER REFERENCES events,
     state TEXT, PRIMARY KEY(service,seq));
+CREATE TABLE IF NOT EXISTS work_orders(id TEXT PRIMARY KEY, core TEXT NOT NULL REFERENCES cores,
+    start INTEGER NOT NULL REFERENCES events, stop INTEGER REFERENCES events);
 '''
 
 
@@ -109,7 +111,7 @@ def sequence(value):
     return value
 
 
-OBJECT_KEYS = ('service', 'round', 'capture', 'path', 'candidate', 'joint', 'core', 'work', 'version')
+OBJECT_KEYS = ('order', 'service', 'round', 'capture', 'path', 'candidate', 'joint', 'core', 'work', 'version')
 PHYSICAL = {'splice.join', 'splice.cut', 'splice.break', 'trace.capture', 'spectrum.open', 'spectrum.restore'}
 
 
@@ -123,8 +125,8 @@ class Store:
                                       timeout=10, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA foreign_keys=ON')
-        if initialize or str(path) == ':memory:':
-            self.db.executescript('BEGIN IMMEDIATE;'+SCHEMA+'COMMIT;')
+        # Idempotent: existing ledgers gain any newly introduced tables on open.
+        self.db.executescript('BEGIN IMMEDIATE;'+SCHEMA+'COMMIT;')
 
     def __enter__(self):
         return self

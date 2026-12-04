@@ -81,6 +81,11 @@ def activation(s, seq, p, restore=False):
     evidence = [plan_row['id'],test['id'],version]
     if any(item['result'] != 'PASS' for item in receivers):
         raise Reject('POWER_OUT_OF_RANGE', revision=revision, evidence=evidence, stages=stages, receivers=receivers)
+    source = next(device for device in devices if device['role'] == 'tx')
+    conflicts = topology.light_conflicts(s, source=source['anchor'])
+    if conflicts:
+        raise Reject('LIGHT_REACHES_WORK', revision=revision, evidence=evidence,
+                     orders=sorted({c['order'] for c in conflicts}))
     data = dict(path=intent['path'], slot=requested, version=version, stages=stages, receivers=receivers,
                 devices=devices, transmit=intent['transmit'])
     s.run('INSERT INTO openings VALUES(?,?,?,?,?,?,NULL,?)', seq,key,revision,test['id'],plan_row['id'],seq,encode(data))
